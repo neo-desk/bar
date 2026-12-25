@@ -1,0 +1,34 @@
+[package]
+name = "neo-bar"
+description = "NeoBar: the bar along the top of the Neo desktop on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neo.workspace = true
+neo-desktop.workspace = true
+# The clock and the calendar.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# What passes between the bar and the compositor.
+serde_json = "1.0.151"
+
+[workspace]
+resolver = "3"
+members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neo-desk/bar"
+
+# What every Neo app shares, at a revision of github.com/neo-desk/toolkit (a tag
+# once the toolkit has one).
+# To work on both side by side, see `.cargo/local.toml.example`.
+[workspace.dependencies]
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "b7fadc3989e9f66e15eb2ed1122b2d7324f6e0bd" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "b7fadc3989e9f66e15eb2ed1122b2d7324f6e0bd" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "b7fadc3989e9f66e15eb2ed1122b2d7324f6e0bd" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "b7fadc3989e9f66e15eb2ed1122b2d7324f6e0bd" }

@@ -121,6 +121,9 @@ enum Msg {
     /// Something asked for did not come about, and why.
     Failed(String),
     OpenSettings,
+    /// Start again on the version installed, as NeoToolbox's Restart
+    /// button asks.
+    RestartForUpdate,
 }
 
 /// What the bar can be asked to do by name: from a key in its settings
@@ -135,6 +138,7 @@ fn commands() -> Commands<Msg> {
         .with("panel", "calendar|network|sound|battery|power", "Opens a panel, or puts it away if it is open.", |a| a.text(0).and_then(|id| Panel::from_id(&id).map(Msg::Toggle).ok_or_else(|| format!("no such panel: {id}"))))
         .add("close", "Puts away the panel that is open.", || Msg::Close)
         .add("mute", "Turns the sound off, or on again.", || Msg::Mute)
+        .restart(|| Msg::RestartForUpdate)
         .event("opened", "panel", "A panel was opened.")
         .event("closed", "panel", "A panel was put away.")
 }
@@ -149,6 +153,8 @@ enum Act {
     /// `reboot` or `poweroff`, asked of the system.
     Leave(&'static str),
     Settings,
+    /// The bar started again on the version installed.
+    RestartForUpdate,
 }
 
 /// The bar as it stands: a fold over what it hears and what is pressed.
@@ -298,6 +304,7 @@ impl Bar {
                 self.close(acts);
                 acts.push(Act::Settings);
             }
+            Msg::RestartForUpdate => acts.push(Act::RestartForUpdate),
         }
     }
 
@@ -610,6 +617,11 @@ fn perform(act: Act, desk: &Desk, proxy: Option<&Proxy<Msg>>) {
     if cfg!(test) {
         return;
     }
+    // Nothing holds it: the bar has no work under way to lose.
+    if act == Act::RestartForUpdate {
+        neo_desktop::update::restart_when_free();
+        return;
+    }
     let proxy = proxy.cloned();
     std::thread::spawn(move || {
         let went = match act {
@@ -621,6 +633,7 @@ fn perform(act: Act, desk: &Desk, proxy: Option<&Proxy<Msg>>) {
             }
             Act::Leave(verb) => system::leave(verb),
             Act::Settings => neo_desktop::fs::open_with("neo-settings", "Settings", &[]).then_some(()).ok_or_else(|| "Settings is not installed.".to_owned()),
+            Act::RestartForUpdate => Ok(()),
         };
         if let (Err(why), Some(proxy)) = (went, proxy) {
             proxy.send(Msg::Failed(why));
@@ -691,6 +704,17 @@ mod tests {
         let mut desktop = Desktop::load();
         desktop.appearance.scheme = neo_desktop::SchemePref::Light;
         neo::testing::reactive(NeoBar { desktop, bar: sample(), socket: None }, Size::new(1280.0, size as f32)).expect("a GPU adapter is required for these tests")
+    }
+
+    /// NeoToolbox's Restart button runs this: the bar starts again on the
+    /// version installed. Nothing holds it: there is no work under way to lose.
+    #[test]
+    fn can_be_restarted_from_neo_toolbox() {
+        let run = neo_desktop::control::Invocation::new("bar.updates.restart");
+        assert!(matches!(commands().resolve(&run), Ok(Msg::RestartForUpdate)));
+        let (after, acts) = sample().step(&Msg::RestartForUpdate);
+        assert_eq!(acts, [Act::RestartForUpdate]);
+        assert_eq!(after.open, sample().open, "the bar is left as it was until it starts again");
     }
 
     #[test]

@@ -29,7 +29,7 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 use neo::frp::{self, Behavior};
 use neo::prelude::*;
 use neo::{Inputs, Key, Outputs, Proxy, Reactive, Size};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::reactive::Shared;
 use neo_desktop::tiling::{Layout, Mode};
 use neo_desktop::ui::sheet;
@@ -124,6 +124,8 @@ enum Msg {
     /// Start again on the version installed, as NeoToolbox's Restart
     /// button asks.
     RestartForUpdate,
+    /// `bar.status`, answered with what the bar shows.
+    Status(Reply),
 }
 
 /// What the bar can be asked to do by name: from a key in its settings
@@ -132,15 +134,24 @@ enum Msg {
 fn commands() -> Commands<Msg> {
     Commands::new("neo-bar", "bar")
         .add("overview", "Shows every window at once, or goes back.", || Msg::Overview)
+        .effect(Effect::Change)
         .add("search", "Opens the search.", || Msg::Search)
-        .with("windows", "floating|tiling|scratchpad", "Says how windows are kept.", |a| a.text(0).and_then(|id| Mode::from_id(&id).map(Msg::Mode).ok_or_else(|| format!("no such way to keep windows: {id}"))))
+        .effect(Effect::Change)
+        .with("windows", "mode: floating|tiling|scratchpad", "Says how windows are kept.", |a| a.text(0).and_then(|id| Mode::from_id(&id).map(Msg::Mode).ok_or_else(|| format!("no such way to keep windows: {id}"))))
+        .effect(Effect::Change)
         .add("next-layout", "Goes to the next way of tiling.", || Msg::NextLayout)
-        .with("panel", "calendar|network|sound|battery|power", "Opens a panel, or puts it away if it is open.", |a| a.text(0).and_then(|id| Panel::from_id(&id).map(Msg::Toggle).ok_or_else(|| format!("no such panel: {id}"))))
+        .effect(Effect::Change)
+        .with("panel", "panel: calendar|network|sound|battery|power", "Opens a panel, or puts it away if it is open.", |a| a.text(0).and_then(|id| Panel::from_id(&id).map(Msg::Toggle).ok_or_else(|| format!("no such panel: {id}"))))
+        .effect(Effect::Change)
         .add("close", "Puts away the panel that is open.", || Msg::Close)
+        .effect(Effect::Change)
         .add("mute", "Turns the sound off, or on again.", || Msg::Mute)
+        .effect(Effect::Change)
+        .query("status", "", "{panel?: calendar|network|sound|battery|power, window?: {app: text, title: text}, mode?: floating|tiling|scratchpad, volume?: {level: number, muted: bool}, battery?: {percent: integer, charging: bool}, network?: text}", "What the bar shows now: the panel open, the window that has the keyboard, how windows are kept, the sound, the battery and the network's name, each left out where there is none.", |_, reply| Ok(Msg::Status(reply)))
+        .effect(Effect::Read)
         .restart(|| Msg::RestartForUpdate)
-        .event("opened", "panel", "A panel was opened.")
-        .event("closed", "panel", "A panel was put away.")
+        .event("opened", "panel: calendar|network|sound|battery|power", "A panel was opened.")
+        .event("closed", "panel: calendar|network|sound|battery|power", "A panel was put away.")
 }
 
 /// What is to be done, of what the bar is asked: by the compositor, the
@@ -305,7 +316,32 @@ impl Bar {
                 acts.push(Act::Settings);
             }
             Msg::RestartForUpdate => acts.push(Act::RestartForUpdate),
+            Msg::Status(_) => {}
         }
+    }
+
+    /// What the bar shows, as `bar.status` answers.
+    fn status(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(p) = self.open {
+            out.insert("panel".into(), json!(p.id()));
+        }
+        if let Some(w) = self.state.as_ref().and_then(State::front) {
+            out.insert("window".into(), json!({ "app": w.app, "title": w.title }));
+        }
+        if let Some(mode) = self.state.as_ref().and_then(|s| s.mode) {
+            out.insert("mode".into(), json!(mode.id()));
+        }
+        if let Some(v) = self.reading.volume {
+            out.insert("volume".into(), json!({ "level": v.level, "muted": v.muted }));
+        }
+        if let Some(b) = self.reading.battery {
+            out.insert("battery".into(), json!({ "percent": b.percent, "charging": b.charging }));
+        }
+        if let Some(name) = self.reading.net.as_ref().and_then(|n| n.name.clone()) {
+            out.insert("network".into(), json!(name));
+        }
+        Value::Object(out)
     }
 
     fn view(&self) -> Element<Msg> {
@@ -544,6 +580,10 @@ impl Reactive for NeoBar {
         shared.emit(&turned.filter_map(|(before, _, _)| before), "closed", |p| json!({ "panel": p.id() }));
         shared.emit(&turned.filter_map(|(_, after, _)| after), "opened", |p| json!({ "panel": p.id() }));
 
+        // Asked by name: what the bar shows.
+        let asked = io.ui.filter_map(|m| if let Msg::Status(r) = m { Some(r) } else { None });
+        shared.answer(&asked, &bar, |b| b.status());
+
         let mut out = Outputs::new(bar.map(|b| b.view()));
         out.title = Behavior::constant("NeoBar".into());
         // The compositor says how wide it is; this is only until it has.
@@ -715,6 +755,29 @@ mod tests {
         let (after, acts) = sample().step(&Msg::RestartForUpdate);
         assert_eq!(acts, [Act::RestartForUpdate]);
         assert_eq!(after.open, sample().open, "the bar is left as it was until it starts again");
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument_and_says_why() {
+        let run = |name: &str, args: Vec<Value>| commands().resolve(&neo_desktop::control::Invocation { name: name.into(), args }).err();
+        assert_eq!(run("bar.panel", vec![json!("clock")]).as_deref(), Some("bar.panel's argument 1 (panel) should be one of calendar, network, sound, battery or power, not “clock” (bar.panel calendar|network|sound|battery|power)"));
+        assert!(run("bar.windows", vec![]).unwrap().contains("(mode)"), "it needs to know which");
+        assert!(run("bar.mute", vec![json!(true)]).unwrap().contains("takes no arguments"));
+        for info in commands().commands() {
+            assert!(info.effect.is_some() && info.params.is_some(), "{} is typed and says its effect", info.name);
+        }
+    }
+
+    #[test]
+    fn what_the_bar_shows_is_answered() {
+        let mut h = harness(BAR);
+        h.app_mut().send(Msg::Toggle(Panel::Sound));
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&neo_desktop::control::Invocation::new("bar.status"))).unwrap();
+        h.app_mut().send(m);
+        let got = answer.unwrap().wait().unwrap();
+        assert_eq!((got["panel"].clone(), got["window"].clone(), got["mode"].clone()), (json!("sound"), json!({ "app": "org.neo.Code", "title": "main.rs — NeoCode" }), json!("tiling")), "{got}");
+        assert_eq!((got["battery"].clone(), got["network"].clone(), got["volume"]["muted"].clone()), (json!({ "percent": 72, "charging": false }), json!("Home"), json!(false)), "{got}");
+        assert!((got["volume"]["level"].as_f64().unwrap() - 0.4).abs() < 1e-6, "{got}");
     }
 
     #[test]

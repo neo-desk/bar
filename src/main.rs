@@ -54,10 +54,12 @@ enum Panel {
     Sound,
     Battery,
     Power,
+    /// Neo Flow's runs going, each with Stop, and Stop all.
+    Flows,
 }
 
 impl Panel {
-    const ALL: [Panel; 5] = [Panel::Calendar, Panel::Network, Panel::Sound, Panel::Battery, Panel::Power];
+    const ALL: [Panel; 6] = [Panel::Calendar, Panel::Network, Panel::Sound, Panel::Battery, Panel::Power, Panel::Flows];
 
     /// What it is called in commands and events.
     fn id(self) -> &'static str {
@@ -67,11 +69,27 @@ impl Panel {
             Panel::Sound => "sound",
             Panel::Battery => "battery",
             Panel::Power => "power",
+            Panel::Flows => "flows",
         }
     }
 
     fn from_id(id: &str) -> Option<Panel> {
         Panel::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
+/// A run going in Neo Flow, as `flow.runs` says it.
+#[derive(Clone, Debug, PartialEq)]
+struct FlowRun {
+    flow: String,
+    title: String,
+    run: i64,
+    waiting: bool,
+}
+
+impl FlowRun {
+    fn of(v: &Value) -> Option<Self> {
+        Some(FlowRun { flow: v["flow"].as_str()?.to_owned(), title: v["title"].as_str().filter(|t| !t.is_empty()).or(v["flow"].as_str()).unwrap_or_default().to_owned(), run: v["run"].as_i64().unwrap_or(0), waiting: v["waiting_for_you"].as_bool().unwrap_or(false) })
     }
 }
 
@@ -126,6 +144,10 @@ enum Msg {
     RestartForUpdate,
     /// `bar.status`, answered with what the bar shows.
     Status(Reply),
+    /// The runs going in Neo Flow now.
+    Flows(Vec<FlowRun>),
+    /// Stop this flow's runs, or every run (none).
+    StopFlows(Option<String>),
 }
 
 /// What the bar can be asked to do by name: from a key in its settings
@@ -141,17 +163,17 @@ fn commands() -> Commands<Msg> {
         .effect(Effect::Change)
         .add("next-layout", "Goes to the next way of tiling.", || Msg::NextLayout)
         .effect(Effect::Change)
-        .with("panel", "panel: calendar|network|sound|battery|power", "Opens a panel, or puts it away if it is open.", |a| a.text(0).and_then(|id| Panel::from_id(&id).map(Msg::Toggle).ok_or_else(|| format!("no such panel: {id}"))))
+        .with("panel", "panel: calendar|network|sound|battery|power|flows", "Opens a panel, or puts it away if it is open.", |a| a.text(0).and_then(|id| Panel::from_id(&id).map(Msg::Toggle).ok_or_else(|| format!("no such panel: {id}"))))
         .effect(Effect::Change)
         .add("close", "Puts away the panel that is open.", || Msg::Close)
         .effect(Effect::Change)
         .add("mute", "Turns the sound off, or on again.", || Msg::Mute)
         .effect(Effect::Change)
-        .query("status", "", "{panel?: calendar|network|sound|battery|power, window?: {app: text, title: text}, mode?: floating|tiling|scratchpad, volume?: {level: number, muted: bool}, battery?: {percent: integer, charging: bool}, network?: text}", "What the bar shows now: the panel open, the window that has the keyboard, how windows are kept, the sound, the battery and the network's name, each left out where there is none.", |_, reply| Ok(Msg::Status(reply)))
+        .query("status", "", "{panel?: calendar|network|sound|battery|power|flows, flows?: integer, window?: {app: text, title: text}, mode?: floating|tiling|scratchpad, volume?: {level: number, muted: bool}, battery?: {percent: integer, charging: bool}, network?: text}", "What the bar shows now: the panel open, the window that has the keyboard, how windows are kept, the sound, the battery and the network's name, each left out where there is none.", |_, reply| Ok(Msg::Status(reply)))
         .effect(Effect::Read)
         .restart(|| Msg::RestartForUpdate)
-        .event("opened", "panel: calendar|network|sound|battery|power", "A panel was opened.")
-        .event("closed", "panel: calendar|network|sound|battery|power", "A panel was put away.")
+        .event("opened", "panel: calendar|network|sound|battery|power|flows", "A panel was opened.")
+        .event("closed", "panel: calendar|network|sound|battery|power|flows", "A panel was put away.")
 }
 
 /// What is to be done, of what the bar is asked: by the compositor, the
@@ -166,6 +188,8 @@ enum Act {
     Settings,
     /// The bar started again on the version installed.
     RestartForUpdate,
+    /// Neo Flow's runs stopped: one flow's, or all.
+    StopFlows(Option<String>),
 }
 
 /// The bar as it stands: a fold over what it hears and what is pressed.
@@ -187,6 +211,8 @@ struct Bar {
     holding: bool,
     /// What went wrong last, shown until something else is done.
     error: Option<String>,
+    /// Neo Flow's runs going.
+    flows: Vec<FlowRun>,
 }
 
 fn first_of_month(d: NaiveDate) -> NaiveDate {
@@ -201,7 +227,7 @@ fn shortened(s: &str, most: usize) -> String {
 impl Bar {
     fn new() -> Self {
         let now = Local::now().naive_local();
-        Self { state: None, reading: Reading::default(), now, open: None, focused: false, month: first_of_month(now.date()), asking: None, holding: false, error: None }
+        Self { state: None, reading: Reading::default(), now, open: None, focused: false, month: first_of_month(now.date()), asking: None, holding: false, error: None, flows: vec![] }
     }
 
     /// The bar after `m`, and what is to be done about it.
@@ -276,6 +302,7 @@ impl Bar {
             // Asked for by name, where there is no button for it.
             Msg::Toggle(Panel::Sound) if self.reading.volume.is_none() => {}
             Msg::Toggle(Panel::Battery) if self.reading.battery.is_none() => {}
+            Msg::Toggle(Panel::Flows) if self.flows.is_empty() => {}
             Msg::Toggle(panel) => self.show(*panel, acts),
             Msg::Close => self.close(acts),
             Msg::Focus(true) => self.focused = true,
@@ -317,6 +344,14 @@ impl Bar {
             }
             Msg::RestartForUpdate => acts.push(Act::RestartForUpdate),
             Msg::Status(_) => {}
+            Msg::Flows(runs) => {
+                self.flows = runs.clone();
+                // Nothing left to stop: the panel goes.
+                if runs.is_empty() && self.open == Some(Panel::Flows) {
+                    self.close(acts);
+                }
+            }
+            Msg::StopFlows(which) => acts.push(Act::StopFlows(which.clone())),
         }
     }
 
@@ -325,6 +360,9 @@ impl Bar {
         let mut out = serde_json::Map::new();
         if let Some(p) = self.open {
             out.insert("panel".into(), json!(p.id()));
+        }
+        if !self.flows.is_empty() {
+            out.insert("flows".into(), json!(self.flows.len()));
         }
         if let Some(w) = self.state.as_ref().and_then(State::front) {
             out.insert("window".into(), json!({ "app": w.app, "title": w.title }));
@@ -421,6 +459,12 @@ impl Bar {
             let shown = row().spacing(5.0).align(Align::Center).push(icon(glyph).size(16.0).tone(tone)).push(text(format!("{}%", b.percent)).role(TextRole::Caption).tone(tone));
             r = r.push(self.item(shown, self.open == Some(Panel::Battery), Msg::Toggle(Panel::Battery)));
         }
+        // While any flow runs: how many, and the way to stop them.
+        if !self.flows.is_empty() {
+            let waiting = self.flows.iter().any(|f| f.waiting);
+            let shown = row().spacing(5.0).align(Align::Center).push(icon(icons::WORKFLOW).size(16.0).tone(if waiting { Tone::Warn } else { Tone::Accent })).push(text(self.flows.len().to_string()).role(TextRole::Caption));
+            r = r.push(self.item(shown, self.open == Some(Panel::Flows), Msg::Toggle(Panel::Flows)));
+        }
         r.push(self.item(icon(icons::POWER).size(16.0), self.open == Some(Panel::Power), Msg::Toggle(Panel::Power))).into()
     }
 
@@ -467,6 +511,21 @@ impl Bar {
                 let (percent, charging) = self.reading.battery.map_or((0, false), |b| (b.percent, b.charging));
                 col = col.push(heading("Battery")).push(quiet(format!("{percent}%, {}", if charging { "charging" } else { "not charging" })));
                 220.0
+            }
+            Panel::Flows => {
+                col = col.spacing(6.0).push(heading("Flows running"));
+                for f in &self.flows {
+                    let about = if f.waiting { format!("run {} · waiting for you", f.run) } else { format!("run {}", f.run) };
+                    let line = row()
+                        .spacing(8.0)
+                        .align(Align::Center)
+                        .width(Length::Fill)
+                        .push(column().width(Length::Fill).push(text(shortened(&f.title, 32))).push(text(about).role(TextRole::Caption).tone(if f.waiting { Tone::Warn } else { Tone::Muted })))
+                        .push(button("Stop").on_press(Msg::StopFlows(Some(f.flow.clone()))));
+                    col = col.push(line);
+                }
+                col = col.push(row().width(Length::Fill).push(Space::fill_x()).push(button("Stop all").kind(ButtonKind::Accent).on_press(Msg::StopFlows(None))));
+                300.0
             }
             Panel::Power => {
                 col = col.spacing(4.0);
@@ -614,6 +673,8 @@ fn listen(desk: &Desk, socket: Option<PathBuf>, proxy: Proxy<Msg>) {
     if cfg!(test) {
         return;
     }
+    let flows = proxy.clone();
+    std::thread::spawn(move || follow_flows(&flows));
     let clock = proxy.clone();
     std::thread::spawn(move || {
         let mut shown = String::new();
@@ -646,6 +707,30 @@ fn listen(desk: &Desk, socket: Option<PathBuf>, proxy: Proxy<Msg>) {
     });
 }
 
+/// Follows Neo Flow's runtime: the runs going, asked again whenever one
+/// starts or ends, and none while the runtime is not there.
+fn follow_flows(proxy: &Proxy<Msg>) {
+    use neo_desktop::control::ipc;
+    let runs = |p: &Proxy<Msg>| {
+        if let Ok(Value::Array(rs)) = ipc::ask("flow", &json!({ "run": "flow.runs", "args": [] })) {
+            p.send(Msg::Flows(rs.iter().filter_map(FlowRun::of).collect()));
+        }
+    };
+    loop {
+        if ipc::ask("flow", &json!({ "hello": true })).is_ok() {
+            runs(proxy);
+            let _ = ipc::watch("flow", &[], |e| {
+                if matches!(e["event"].as_str(), Some("flow.run-started" | "flow.run-ended" | "flow.run-resumed" | "flow.approval-asked" | "flow.approval-ended")) {
+                    runs(proxy);
+                }
+                true
+            });
+            proxy.send(Msg::Flows(vec![]));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 /// Does what is to be done. What takes a while is done off the window's
 /// thread, and what goes wrong is heard of as [`Msg::Failed`]. Tests ask
 /// only the compositor.
@@ -674,6 +759,13 @@ fn perform(act: Act, desk: &Desk, proxy: Option<&Proxy<Msg>>) {
             Act::Leave(verb) => system::leave(verb),
             Act::Settings => neo_desktop::fs::open_with("neo-settings", "Settings", &[]).then_some(()).ok_or_else(|| "Settings is not installed.".to_owned()),
             Act::RestartForUpdate => Ok(()),
+            Act::StopFlows(which) => {
+                let asked = match &which {
+                    Some(f) => json!({ "run": "flow.stop", "args": [f] }),
+                    None => json!({ "run": "flow.stop-all", "args": [] }),
+                };
+                neo_desktop::control::ipc::ask("flow", &asked).map(drop).map_err(|e| format!("Neo Flow's runs could not be stopped: {e}"))
+            }
         };
         if let (Err(why), Some(proxy)) = (went, proxy) {
             proxy.send(Msg::Failed(why));
@@ -709,13 +801,14 @@ fn sample() -> Bar {
         battery: Some(system::Battery { percent: 72, charging: false }),
         volume: Some(Volume { level: 0.4, muted: false }),
     };
+    bar.flows = vec![FlowRun { flow: "read-a-page".into(), title: "Read a page and do what it says".into(), run: 3, waiting: true }];
     bar
 }
 
 fn snapshots(dir: PathBuf) {
     use neo_desktop::SchemePref::{Dark, Light};
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
-    for (name, open, scheme) in [("bar", None, Light), ("bar-dark", None, Dark), ("bar-calendar", Some(Panel::Calendar), Light), ("bar-network", Some(Panel::Network), Light), ("bar-sound", Some(Panel::Sound), Dark), ("bar-power", Some(Panel::Power), Dark)] {
+    for (name, open, scheme) in [("bar", None, Light), ("bar-dark", None, Dark), ("bar-calendar", Some(Panel::Calendar), Light), ("bar-network", Some(Panel::Network), Light), ("bar-sound", Some(Panel::Sound), Dark), ("bar-power", Some(Panel::Power), Dark), ("bar-flows", Some(Panel::Flows), Dark)] {
         let mut desktop = Desktop::load();
         desktop.appearance.scheme = scheme;
         let bar = Bar { open, ..sample() };
@@ -760,7 +853,7 @@ mod tests {
     #[test]
     fn a_typed_command_refuses_a_bad_argument_and_says_why() {
         let run = |name: &str, args: Vec<Value>| commands().resolve(&neo_desktop::control::Invocation { name: name.into(), args }).err();
-        assert_eq!(run("bar.panel", vec![json!("clock")]).as_deref(), Some("bar.panel's argument 1 (panel) should be one of calendar, network, sound, battery or power, not “clock” (bar.panel calendar|network|sound|battery|power)"));
+        assert_eq!(run("bar.panel", vec![json!("clock")]).as_deref(), Some("bar.panel's argument 1 (panel) should be one of calendar, network, sound, battery, power or flows, not “clock” (bar.panel calendar|network|sound|battery|power|flows)"));
         assert!(run("bar.windows", vec![]).unwrap().contains("(mode)"), "it needs to know which");
         assert!(run("bar.mute", vec![json!(true)]).unwrap().contains("takes no arguments"));
         for info in commands().commands() {
@@ -877,7 +970,7 @@ mod tests {
         let mut bar = sample();
         bar.reading = Reading::default();
         for panel in Panel::ALL {
-            let there = !matches!(panel, Panel::Sound | Panel::Battery);
+            let there = !matches!(panel, Panel::Sound | Panel::Battery | Panel::Flows);
             assert_eq!(bar.step(&Msg::Toggle(panel)).0.open, there.then_some(panel));
             assert_eq!(Panel::from_id(panel.id()), Some(panel));
         }
@@ -900,4 +993,23 @@ mod tests {
         assert_eq!(shortened("ab", 2), "ab");
         assert_eq!(shortened("abc", 2), "a…");
     }
+
+    #[test]
+    fn while_a_flow_runs_the_bar_shows_it_and_stops_one_or_all() {
+        let bar = Bar::new();
+        assert_eq!(bar.step(&Msg::Toggle(Panel::Flows)).0.open, None, "nothing running: no panel");
+        let runs = vec![FlowRun { flow: "page".into(), title: "Read a page".into(), run: 3, waiting: true }, FlowRun { flow: "laps".into(), title: "Note my laps".into(), run: 1, waiting: false }];
+        let (bar, _) = bar.step(&Msg::Flows(runs));
+        assert_eq!(bar.status()["flows"], 2);
+        let (bar, acts) = bar.step(&Msg::Toggle(Panel::Flows));
+        assert_eq!(bar.open, Some(Panel::Flows));
+        assert_eq!(acts, [Act::Desk("bar.height", vec![json!(OPEN)])]);
+        assert_eq!(bar.step(&Msg::StopFlows(Some("page".into()))).1, [Act::StopFlows(Some("page".into()))]);
+        assert_eq!(bar.step(&Msg::StopFlows(None)).1, [Act::StopFlows(None)]);
+        // The runs gone: the panel goes with them.
+        let (bar, acts) = bar.step(&Msg::Flows(vec![]));
+        assert_eq!((bar.open, acts), (None, vec![Act::Desk("bar.height", vec![json!(BAR)])]));
+        assert!(Panel::from_id("flows").is_some());
+    }
+
 }

@@ -969,6 +969,7 @@ mod tests {
     fn what_is_not_there_has_no_panel() {
         let mut bar = sample();
         bar.reading = Reading::default();
+        bar.flows = vec![];
         for panel in Panel::ALL {
             let there = !matches!(panel, Panel::Sound | Panel::Battery | Panel::Flows);
             assert_eq!(bar.step(&Msg::Toggle(panel)).0.open, there.then_some(panel));
